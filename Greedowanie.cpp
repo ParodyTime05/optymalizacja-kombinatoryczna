@@ -215,11 +215,22 @@ void ZapiszRozwiazanie(const string& nazwa_pliku_wyjsciowego, const Rozwiazanie&
     wyjscie.close(); 
 }
 
-int main() {
+int main(int argc, char* argv[] ) {
+    if (argv < 3){
+       printf("Za mało plików");
+       return 1;
+    }
+
+    if (argv > 3){
+       printf("Za dużo plików");
+       return 1;
+    }
+
+
     auto start_czasu = chrono::high_resolution_clock::now();
 
-    string plik_wejsciowy = "r101_25.txt";
-    string plik_wyjsciowy = "wynik_zachlanny.txt";
+    string plik_wejsciowy = argv[1];
+    string plik_wyjsciowy = argv[2];
     int miejsce_w_tirze = 0;
 
     vector<Dane> lista_danych = WczytajPlik(plik_wejsciowy, miejsce_w_tirze);
