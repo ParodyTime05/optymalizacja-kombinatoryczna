@@ -2,10 +2,12 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
-#include <iomanip>
 #include <chrono>
 #include <fstream>
 #include <string>
+#include <cstdio>
+#include <numeric>
+#include <cstdint>
 
 using namespace std;
 
@@ -33,7 +35,7 @@ struct Pozycja {
     double y_pos;
 };
 
-vector<Dane> WczytajPlik(const string& nazwa_pliku, int& pojemnosc_tira) {
+vector<Dane> LoadFile(const string& nazwa_pliku, int& pojemnosc_tira) {
     ifstream plik(nazwa_pliku);
     if (!plik.is_open()) {
         cout << "BLAD: Nie udalo sie otworzyc pliku " << nazwa_pliku << endl;
@@ -77,6 +79,12 @@ vector<Dane> WczytajPlik(const string& nazwa_pliku, int& pojemnosc_tira) {
 
 // Sekcja z Zadaniem
 
+//Droga do kolejnego
+inline double RouteMath(double d, struct Pozycja nasz, struct Pozycja kolej) {
+    d += hypot(nasz.x_pos - kolej.x_pos, nasz.y_pos - kolej.y_pos);
+    return d;
+}
+
 bool BetterChecker(const WynikiTrasy &a, const WynikiTrasy &b) {
     if (a.dopuszczalne != b.dopuszczalne) {
         return a.dopuszczalne > b.dopuszczalne;
@@ -90,13 +98,6 @@ bool BetterChecker(const WynikiTrasy &a, const WynikiTrasy &b) {
     return a.koszt < b.koszt;
 }
 
-//Droga do kolejnego
-double RouteMath(double d, struct Pozycja nasz, struct Pozycja kolej) {
-    double x_suma = (nasz.x_pos - kolej.x_pos)*(nasz.x_pos - kolej.x_pos);
-    double y_suma = (nasz.y_pos - kolej.y_pos)*(nasz.y_pos - kolej.y_pos);
-    d += sqrt(x_suma + y_suma);
-    return d;
-}
 
 //Sprawdzanie czy jest miejsce
 bool Decider(const int miejsce_stale, int &miejsce_tir, int miejsce_pkt) {
@@ -149,8 +150,27 @@ void GeneratePopulation(vector<vector<int>>& populacja, int wielkosc_populacji, 
     }
 }
 
+//Dodanie dwóch dobrych genomów startowych (posortowane po oknach czasowych)
+void SeedPopulation(vector<vector<int>>& populacja, int ile_punktow, const vector<Dane>& lista_danych) {
+    if (populacja.size() < 2) return;
+
+    //Sortowanie po końcu okna
+    iota(populacja[0].begin(), populacja[0].end(), 1);
+    sort(populacja[0].begin(), populacja[0].end(), [&](int a, int b) {
+        return lista_danych[a].l_due_date < lista_danych[b].l_due_date;
+    });
+
+    //Sortowanie po początku okna
+    iota(populacja[1].begin(), populacja[1].end(), 1);
+    sort(populacja[1].begin(), populacja[1].end(), [&](int a, int b) {
+        return lista_danych[a].e_ready_time < lista_danych[b].e_ready_time;
+    });
+}
+
 //To są warunki naszego zadania
-WynikiTrasy Fitness(const vector<int>& gen, int ilosc_punktow, const vector<Dane>& lista_danych, const int miejsce_w_tirze) {
+//Teraz tir wraca do bazy także wtedy, gdy spóźniłby się do punktu (nie tylko gdy zabraknie miejsca)
+//Opcjonalny wskaźnik trasy dostaje podział genomu na poszczególne trasy
+WynikiTrasy Fitness(const vector<int>& gen, int ilosc_punktow, const vector<Dane>& lista_danych, const int miejsce_w_tirze, vector<vector<int>>* trasy = nullptr) {
     struct Pozycja baza_pozycja{lista_danych[0].x_coordinate, lista_danych[0].y_coordinate};
     struct Pozycja nasza_pozycja = baza_pozycja;
 
@@ -160,6 +180,12 @@ WynikiTrasy Fitness(const vector<int>& gen, int ilosc_punktow, const vector<Dane
     double cala_trasa = 0.0;
     int liczba_tras = 1;
     int zmienne_miejsce_w_tirze = miejsce_w_tirze;
+
+    //Punkty aktualnie jadącego tira
+    vector<int> aktualna_trasa;
+    if (trasy != nullptr) {
+        trasy->clear();
+    }
 
     for (int i = 0; i < ilosc_punktow; i++) {
         //Wybieranie punktu z naszego genomu i branie z tego punktu danych
@@ -177,38 +203,68 @@ WynikiTrasy Fitness(const vector<int>& gen, int ilosc_punktow, const vector<Dane
         bool jedzie_do_bazy = Decider(miejsce_w_tirze, zmienne_miejsce_w_tirze, ile_towaru);
 
         if (jedzie_do_bazy == false) {
-            pojedyncza_trasa = RouteMath(pojedyncza_trasa, nasza_pozycja, kolejna_pozycja);
-            nasza_pozycja = kolejna_pozycja;
-            pojedyncza_trasa = PointChecker(pojedyncza_trasa, godzina_o, godzina_z, ile_czekam);
-            if (pojedyncza_trasa == -1) {
-                return {false, 999, 999999999.0};
+            //Sprawdzamy punkt "na próbę", dopiero potem zatwierdzamy
+            double nowy_czas = RouteMath(pojedyncza_trasa, nasza_pozycja, kolejna_pozycja);
+            nowy_czas = PointChecker(nowy_czas, godzina_o, godzina_z, ile_czekam);
+
+            //Po obsłużeniu punktu tir musi jeszcze zdążyć wrócić do bazy
+            if (nowy_czas != -1) {
+                double powrot = RouteMath(nowy_czas, kolejna_pozycja, baza_pozycja);
+                if (powrot > lista_danych[0].l_due_date) {
+                    nowy_czas = -1;
+                }
+            }
+
+            if (nowy_czas == -1) {
+                //Spóźnienie, więc zamiast odrzucać wszystko, zaczynamy nową trasę
+                jedzie_do_bazy = true;
+            }
+            else {
+                pojedyncza_trasa = nowy_czas;
+                nasza_pozycja = kolejna_pozycja;
+                aktualna_trasa.push_back(wskazywacz);
             }
         }
-        else {
+
+        if (jedzie_do_bazy == true) {
+            //Jeśli trasa jest pusta, a punkt i tak się nie da obsłużyć, to naprawdę brak rozwiązania
+            if (aktualna_trasa.empty()) {
+                return {false, 999, 999999999.0};
+            }
+
             //Dodanie 1 kroku, ponieważ tir jedzie do bazy
             i-=1;
             pojedyncza_trasa = RouteMath(pojedyncza_trasa, nasza_pozycja, baza_pozycja);
             cala_trasa += pojedyncza_trasa;
             pojedyncza_trasa = 0;
             nasza_pozycja = baza_pozycja;
+            zmienne_miejsce_w_tirze = miejsce_w_tirze;
             liczba_tras++;
-        }
 
-        //Powrót do bazy
-        if (i == ilosc_punktow-1) {
-            pojedyncza_trasa = RouteMath(pojedyncza_trasa, nasza_pozycja, baza_pozycja);
-            if (pojedyncza_trasa > lista_danych[0].l_due_date) {
-                return {false, 999, 999999999.0};
+            if (trasy != nullptr) {
+                trasy->push_back(aktualna_trasa);
             }
-
-            cala_trasa += pojedyncza_trasa;
+            aktualna_trasa.clear();
         }
     }
+
+    //Powrót do bazy
+    pojedyncza_trasa = RouteMath(pojedyncza_trasa, nasza_pozycja, baza_pozycja);
+    if (pojedyncza_trasa > lista_danych[0].l_due_date) {
+        return {false, 999, 999999999.0};
+    }
+    cala_trasa += pojedyncza_trasa;
+
+    if (trasy != nullptr && !aktualna_trasa.empty()) {
+        trasy->push_back(aktualna_trasa);
+    }
+
     return  {true, liczba_tras, cala_trasa};
 }
 
 //Wybieranie rodzica do łączenia w parę
-int PickPair(const vector<vector<int>>& populacja, int ilosc_populacji, int ilosc_punktow,  int miejsce_w_tirze, const vector<Dane>& lista_danych, const int ile_kandydatow) {
+//Oceny są policzone raz na pokolenie, więc nie liczymy Fitness od nowa
+int PickPair(const vector<WynikiTrasy>& oceny, int ilosc_populacji, const int ile_kandydatow) {
     //Miesznie jak w genomach
     vector<int> wybrani(ilosc_populacji);
     for (int i = 0; i < ilosc_populacji; i++) {
@@ -222,17 +278,14 @@ int PickPair(const vector<vector<int>>& populacja, int ilosc_populacji, int ilos
 
     //Założenie, że 0 to najlepszy kandydat
     int najlepszy_kandydat = wybrani[0];
-    WynikiTrasy najlepszy_wynik = Fitness(populacja[najlepszy_kandydat], ilosc_punktow, lista_danych, miejsce_w_tirze);
 
     //Sprawdzanie pokolei 4 z losowych punktów
     for (int i = 1; i < ile_kandydatow; i++) {
         int nasz_kandydat = wybrani[i];
-        WynikiTrasy wynik_kandydat = Fitness(populacja[nasz_kandydat], ilosc_punktow, lista_danych, miejsce_w_tirze);
 
         //Ustawianie nowego najlepszgo wyniku
-        if (BetterChecker(wynik_kandydat, najlepszy_wynik) == true) {
+        if (BetterChecker(oceny[nasz_kandydat], oceny[najlepszy_kandydat]) == true) {
             najlepszy_kandydat = nasz_kandydat;
-            najlepszy_wynik = wynik_kandydat;
         }
     }
     return najlepszy_kandydat;
@@ -243,25 +296,21 @@ void CutPair(const vector<int>& rodzic1, const vector<int>& rodzic2, vector<int>
     //Wybieranie losowego miejsca do dzielenia
     int punkt_dzielenia = rand() % ilosc_punktow;
 
+    //Tablica "czy już użyty" zamiast pętli w pętli (O(n) zamiast O(n^2))
+    vector<char> uzyte(ilosc_punktow + 1, 0);
+
     //Zapełnianie listy potomka wartościami z pierwszego rodzica
     for (int i = 0; i <= punkt_dzielenia; i++) {
         potomek[i] = rodzic1[i];
+        uzyte[rodzic1[i]] = 1;
     }
     int index_potomka = punkt_dzielenia+1;
 
     //Wypełnianie wartości od drugiego rodzica
     for (int i = 0; i < ilosc_punktow; i++) {
         int gen = rodzic2[i];
-        bool sprawdz = false;
-        //Sprawdzanie czy wartości się powtarzają
-        for (int j = 0; j <= punkt_dzielenia; j++) {
-            if (potomek[j] == gen) {
-                sprawdz = true;
-                break;
-            }
-        }
         //Jeśli się powtarzają omijamy
-        if (sprawdz == false && index_potomka < ilosc_punktow) {
+        if (uzyte[gen] == 0 && index_potomka < ilosc_punktow) {
             potomek[index_potomka] = gen;
             index_potomka++;
         }
@@ -278,9 +327,43 @@ void Mutation(vector<int>& gen, int ilosc_punktow, double szansa_mutacji ) {
         int index1 = rand() % ilosc_punktow;
         int index2 = rand() % ilosc_punktow;
 
-        swap(gen[index1], gen[index2]);
-
+        //Trzy rodzaje mutacji: zamiana, odwrócenie fragmentu, przesunięcie jednego punktu
+        int rodzaj = rand() % 3;
+        if (rodzaj == 0) {
+            swap(gen[index1], gen[index2]);
+        }
+        else if (rodzaj == 1) {
+            if (index1 > index2) swap(index1, index2);
+            reverse(gen.begin() + index1, gen.begin() + index2 + 1);
+        }
+        else {
+            int wartosc = gen[index1];
+            gen.erase(gen.begin() + index1);
+            gen.insert(gen.begin() + index2, wartosc);
+        }
     }
+}
+
+//Zapis rozwiązania do pliku wyj.txt: w pierwszej linii liczba tras i koszt, potem po jednej trasie w linii
+void ZapiszRozwiazanie(const string& nazwa, const WynikiTrasy& wynik, const vector<vector<int>>& trasy) {
+    FILE* f = fopen(nazwa.c_str(), "w");
+    if (f == nullptr) {
+        printf("BLAD: Nie udalo sie zapisac pliku %s\n", nazwa.c_str());
+        return;
+    }
+    if (wynik.dopuszczalne == false) {
+        fprintf(f, "-1\n");
+    }
+    else {
+        fprintf(f, "%d %.6f\n", (int)trasy.size(), wynik.koszt);
+        for (size_t t = 0; t < trasy.size(); t++) {
+            for (size_t k = 0; k < trasy[t].size(); k++) {
+                fprintf(f, k == 0 ? "%d" : " %d", trasy[t][k]);
+            }
+            fprintf(f, "\n");
+        }
+    }
+    fclose(f);
 }
 
 
@@ -290,29 +373,33 @@ int main() {
     srand(time(NULL));
 
     //Wartości podane
-    string nazwa_pliku = "m2kvrptw-0.txt";
+    string nazwa_wejscia = "../m2kvrptw-0.txt";
+    string nazwa_wyjscia = "../wynik_gd.txt";
     int miejsce_w_tirze = 0;
-    vector<Dane> lista_danych = WczytajPlik(nazwa_pliku, miejsce_w_tirze);
+    vector<Dane> lista_danych = LoadFile(nazwa_wejscia, miejsce_w_tirze);
 
     //Ilość punktów które trzeba odwiedzić (pomijamy punkt 0, czyli magazyn)
     int rozmiar_danych = lista_danych.size() - 1; //Dynamiczny rozmiar z wektora
 
     //Można je zmieniać
-    const int ilosc_populacji = 30;
-    const int liczba_pokolen = 500;
+    const int ilosc_populacji = 100;
+    const int liczba_pokolen = 3000;
     const double szansa_mutacji = 0.5;
-    const int licznik_braku_zmian = 5;
+    const int licznik_braku_zmian = 150;
     const int ile_kandydatow = 4;
+    const double limit_czasu_s = 120.0; //Twardy limit czasu działania w sekundach
 
     int zmienny_licznik_braku_zmian = 0;
     vector<vector<int>> populacja(ilosc_populacji, vector<int>(rozmiar_danych));
     vector<vector<int>> nowa_populacja(ilosc_populacji, vector<int>(rozmiar_danych));
     vector<int> najlepszy_gen(rozmiar_danych);
+    vector<WynikiTrasy> oceny(ilosc_populacji);
 
     WynikiTrasy najlepszy_wynik_calkowity = {false, 999, 999999999.0f};
 
 
     GeneratePopulation(populacja, ilosc_populacji, rozmiar_danych);
+    SeedPopulation(populacja, rozmiar_danych, lista_danych);
 
     //Główna pętla
     for (int pokolenie = 0; pokolenie < liczba_pokolen; pokolenie++) {
@@ -323,6 +410,7 @@ int main() {
         //Sprawdzanie czy wynik jest mniejszy od poprzedniego
         for (int i = 0; i < ilosc_populacji; i++) {
             WynikiTrasy wynik = Fitness(populacja[i], rozmiar_danych, lista_danych, miejsce_w_tirze);
+            oceny[i] = wynik;
 
             if (BetterChecker(wynik, najlepszy_w_pokoleniu) == true) {
                 najlepszy_w_pokoleniu = wynik;
@@ -346,16 +434,23 @@ int main() {
             break;
         }
 
+        //Przerwa gdy skończył się czas
+        chrono::duration<double> uplynelo = chrono::high_resolution_clock::now() - start_czasu;
+        if (uplynelo.count() > limit_czasu_s) {
+            printf("Limit czasu, zatrzymano w pokoleniu nr: %d\n", pokolenie);
+            break;
+        }
+
         //Elitaryzm
         nowa_populacja[0] = populacja[index_najlepszego];
 
         //Tworzenie nowego pokolenia
         for (int i = 1; i < ilosc_populacji; i++) {
-            int index_rodzic1 = PickPair(populacja, ilosc_populacji, rozmiar_danych, miejsce_w_tirze, lista_danych, ile_kandydatow);
-            int index_rodzic2 = PickPair(populacja, ilosc_populacji, rozmiar_danych, miejsce_w_tirze, lista_danych, ile_kandydatow);
+            int index_rodzic1 = PickPair(oceny, ilosc_populacji, ile_kandydatow);
+            int index_rodzic2 = PickPair(oceny, ilosc_populacji, ile_kandydatow);
             int sprawdzacz = 0;
             while (index_rodzic1 == index_rodzic2 && sprawdzacz < 9) {
-                index_rodzic2 = PickPair(populacja, ilosc_populacji, rozmiar_danych, miejsce_w_tirze, lista_danych, ile_kandydatow);
+                index_rodzic2 = PickPair(oceny, ilosc_populacji, ile_kandydatow);
                 sprawdzacz++;
             }
 
@@ -368,32 +463,20 @@ int main() {
 
 
     //Ostateczne drukowanie wyników
+    vector<vector<int>> trasy;
     if (najlepszy_wynik_calkowity.dopuszczalne == false) {
         printf("Żadna pojedyncza_trasa nie spelnia okien trasowych\n");
     }
     else {
+        //Ten sam Fitness zwraca podział na trasy, więc zapis jest zawsze zgodny z oceną
+        Fitness(najlepszy_gen, rozmiar_danych, lista_danych, miejsce_w_tirze, &trasy);
+
         printf("Liczba tras to: %d\n", najlepszy_wynik_calkowity.liczba_tras);
         printf("Najlepszy koszt(czas) to: %f\n", najlepszy_wynik_calkowity.koszt);
-        printf("Najlepsza kolejnosc punktow to: \n0");
-        int zmienne_miejsce_w_tirze = miejsce_w_tirze;
-
-        //Wypisanie 0 jak jedzie do bazy, podobnie do fitness
-        for (int i = 0; i < rozmiar_danych; i++) {
-            int wskazywacz = najlepszy_gen[i];
-
-            int ile_towaru = lista_danych[wskazywacz].q_demand;
-            bool jedzie_do_bazy = Decider(miejsce_w_tirze, zmienne_miejsce_w_tirze, ile_towaru);
-
-            if (jedzie_do_bazy == false) {
-                printf(" -> %d", wskazywacz);
-            }
-            else {
-                i -= 1;
-                printf(" -> 0");
-            }
-        }
-        printf(" -> 0\n");
     }
+    //Zapis do pliku (trasy są puste, gdy nie ma rozwiązania, wtedy zapisze się -1)
+    ZapiszRozwiazanie(nazwa_wyjscia, najlepszy_wynik_calkowity, trasy);
+
     //Wypisanie czasu który minoł/ą
     auto koniec_czasu = chrono::high_resolution_clock::now();
     chrono::duration<double, milli> czas_trwania =  koniec_czasu - start_czasu;
